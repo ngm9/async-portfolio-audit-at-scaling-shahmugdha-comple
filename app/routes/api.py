@@ -6,6 +6,12 @@ from app.models.models import Portfolio, Trade, MarketData, AuditLog
 from app.schemas.schemas import TradeSummary, TradeOut, AuditLogOut, PortfolioSummary
 from sqlalchemy import func
 import datetime
+import time
+import logging
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
 
 @router.get("/portfolio/{portfolio_id}/summary", response_model=PortfolioSummary)
@@ -24,6 +30,8 @@ async def get_portfolio_summary(portfolio_id: int, db: AsyncSession = Depends(ge
 
 @router.post("/portfolio/{portfolio_id}/trade", response_model=TradeOut)
 async def make_trade(portfolio_id: int, trade: TradeSummary, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db)):
+    req_start = time.perf_counter()
+
     t = Trade(
         portfolio_id=portfolio_id,
         ticker=trade.ticker,
@@ -33,10 +41,18 @@ async def make_trade(portfolio_id: int, trade: TradeSummary, background_tasks: B
         trade_time=datetime.datetime.utcnow(),
         status="executed"
     )
+
+    t0 = time.perf_counter()
     db.add(t)
     await db.commit()
+    logger.info("[make_trade] db.add + commit: %.3fs", time.perf_counter() - t0)
+
+    t0 = time.perf_counter()
     await db.refresh(t)
+    logger.info("[make_trade] db.refresh: %.3fs", time.perf_counter() - t0)
+
     background_tasks.add_task(audit_trade_event, t.id, 'TRADE_EXECUTED', db)
+    logger.info("[make_trade] total request handler time: %.3fs", time.perf_counter() - req_start)
     return TradeOut(id=t.id, ticker=t.ticker, portfolio_id=t.portfolio_id, side=t.side, amount=t.amount, price=t.price, trade_time=str(t.trade_time), status=t.status)
 
 @router.get("/audit/{trade_id}", response_model=list[AuditLogOut])
@@ -46,6 +62,16 @@ async def get_audit_logs(trade_id: int, db: AsyncSession = Depends(get_db)):
     return [AuditLogOut(id=l.id, event_type=l.event_type, log_timestamp=str(l.log_timestamp), event_data=l.event_data) for l in logs]
 
 async def audit_trade_event(trade_id: int, event_type: str, db: AsyncSession):
+    bg_start = time.perf_counter()
+    logger.info("[audit_trade_event] background task started for trade_id=%s", trade_id)
+
+    t0 = time.perf_counter()
     a = AuditLog(trade_id=trade_id, event_type=event_type, event_data={"msg": "Executed trade"}, log_timestamp=datetime.datetime.utcnow())
     db.add(a)
+    logger.info("[audit_trade_event] AuditLog object created + added: %.3fs", time.perf_counter() - t0)
+
+    t0 = time.perf_counter()
     await db.commit()
+    logger.info("[audit_trade_event] db.commit: %.3fs", time.perf_counter() - t0)
+
+    logger.info("[audit_trade_event] total background task time: %.3fs", time.perf_counter() - bg_start)
